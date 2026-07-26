@@ -70,6 +70,54 @@ def _normalize_reddit_url(url: str) -> str:
     return url
 
 
+def _is_post_permalink(url: str) -> bool:
+    """True only for a link to a specific Reddit post.
+
+    Post permalinks always contain /comments/. Listing URLs — the subreddit
+    feeds we scrape, e.g. .../r/LocalLLaMA/rising/ — never do.
+    """
+    return "/comments/" in url
+
+
+def _extract_post_url(post: dict) -> str:
+    """Best-effort permalink for a single post from a bdata record.
+
+    bdata does not always put the post permalink in `url` — for some records it
+    echoes back the subreddit listing URL we passed in, which would publish a
+    link to /r/<sub>/rising/ instead of the post. Prefer a real permalink from
+    any field, then reconstruct one from the post id, and only as a last resort
+    fall back to whatever `url` held — even a listing URL. A listing link is a
+    worse link, but it still points at the discussion, so we keep the candidate
+    rather than dropping it.
+    """
+    for key in ("url", "permalink", "post_url", "link", "post_link"):
+        raw = str(post.get(key) or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("/"):  # permalink is often a site-relative path
+            raw = f"https://www.reddit.com{raw}"
+        if _is_post_permalink(raw):
+            return _normalize_reddit_url(raw)
+
+    # Reconstruct from ids when no field carried a usable permalink.
+    post_id = str(post.get("post_id") or post.get("id") or "").strip()
+    community = str(post.get("community_name") or "").strip().removeprefix("r/")
+    if post_id and community:
+        post_id = post_id.removeprefix("t3_")
+        return f"https://www.reddit.com/r/{community}/comments/{post_id}"
+
+    # Last resort: the raw `url` as the original code used it. Not a permalink,
+    # so the link lands on the subreddit listing instead of the post.
+    fallback = _normalize_reddit_url(str(post.get("url") or "").strip())
+    if fallback:
+        logging.warning(
+            "reddit_source: no permalink for %r — falling back to listing url %s",
+            str(post.get("title") or "")[:60],
+            fallback,
+        )
+    return fallback
+
+
 def _post_age_hours(post: dict) -> float:
     """Hours since the Reddit post was created. Falls back to 1 if unknown.
 
@@ -195,10 +243,14 @@ async def _fetch_one_subreddit(subreddit_url: str) -> list[dict]:
 
         results = []
         for post in posts:
-            url = str(post.get("url") or "").strip()
-            url = _normalize_reddit_url(url)
+            url = _extract_post_url(post)
             title = str(post.get("title") or "").strip()
             if not url or not title:
+                logging.warning(
+                    "reddit_source: no post permalink for %r from %s — skipping",
+                    title[:60] or post.get("post_id"),
+                    subreddit_url,
+                )
                 continue
             subreddit = str(post.get("community_name") or "").strip()
             if not subreddit and "/r/" in url:
