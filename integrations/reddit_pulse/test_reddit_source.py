@@ -54,6 +54,120 @@ def test_normalize_reddit_url_strips_query_params():
     )
 
 
+def test_extract_post_url_prefers_a_real_permalink():
+    source = load_source()
+    permalink = "https://www.reddit.com/r/LocalLLaMA/comments/abc123/some_title"
+    assert source._extract_post_url({"url": permalink + "/"}) == permalink
+
+
+def test_extract_post_url_resolves_a_site_relative_permalink():
+    source = load_source()
+    assert (
+        source._extract_post_url({"permalink": "/r/mongodb/comments/xyz789/title/"})
+        == "https://www.reddit.com/r/mongodb/comments/xyz789/title"
+    )
+
+
+def test_extract_post_url_ignores_the_subreddit_listing_url():
+    """The bug: bdata echoes back /r/<sub>/rising/ instead of the permalink."""
+    source = load_source()
+    post = {
+        "url": "https://www.reddit.com/r/LocalLLaMA/rising/",
+        "permalink": "/r/LocalLLaMA/comments/abc123/real_post/",
+    }
+    assert (
+        source._extract_post_url(post)
+        == "https://www.reddit.com/r/LocalLLaMA/comments/abc123/real_post"
+    )
+
+
+def test_extract_post_url_reconstructs_from_post_id():
+    source = load_source()
+    post = {
+        "url": "https://www.reddit.com/r/LocalLLaMA/rising/",
+        "post_id": "t3_abc123",
+        "community_name": "LocalLLaMA",
+    }
+    assert (
+        source._extract_post_url(post)
+        == "https://www.reddit.com/r/LocalLLaMA/comments/abc123"
+    )
+
+
+def test_extract_post_url_strips_only_the_r_slash_prefix_from_community():
+    """lstrip("r/") would eat real leading letters — r/rag must not become ag."""
+    source = load_source()
+    post = {
+        "url": "https://www.reddit.com/r/rag/rising/",
+        "post_id": "abc123",
+        "community_name": "r/rag",
+    }
+    assert (
+        source._extract_post_url(post)
+        == "https://www.reddit.com/r/rag/comments/abc123"
+    )
+
+
+def test_extract_post_url_falls_back_to_the_raw_url_as_a_last_resort():
+    """Nothing identifies the post — keep the candidate on the listing url."""
+    source = load_source()
+    listing_only = {"url": "https://www.reddit.com/r/devops/rising/"}
+    assert (
+        source._extract_post_url(listing_only)
+        == "https://www.reddit.com/r/devops/rising"
+    )
+
+
+def test_extract_post_url_returns_empty_only_when_there_is_no_url_at_all():
+    source = load_source()
+    assert source._extract_post_url({"title": "no url anywhere"}) == ""
+
+
+@pytest.mark.asyncio
+async def test_a_listing_url_record_is_kept_but_a_permalink_wins(monkeypatch):
+    """End-to-end: recover the permalink when possible, keep the listing url when not."""
+    source = load_source()
+    monkeypatch.setattr(
+        source, "SUBREDDITS", ["https://www.reddit.com/r/devops/rising/"]
+    )
+
+    recoverable = _make_post(
+        "https://www.reddit.com/r/devops/rising/",
+        title="Recoverable via post_id",
+        upvotes=300,
+        community_name="devops",
+    )
+    recoverable["post_id"] = "t3_good1"
+
+    async def fake_exec(*_args, **_kwargs):
+        return FakeProcess(
+            json.dumps(
+                [
+                    recoverable,
+                    _make_post(
+                        "https://www.reddit.com/r/devops/rising/",
+                        title="Nothing to recover from",
+                        upvotes=200,
+                        community_name="devops",
+                    ),
+                ]
+            )
+        )
+
+    monkeypatch.setattr(source.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(source.shutil, "which", lambda _: "/usr/local/bin/bdata")
+
+    candidates = await source.fetch_reddit_candidates(max_results=10, db=FakeDb())
+    urls = {c["title"]: c["url"] for c in candidates}
+
+    # post_id was available → reconstructed permalink, not the listing url.
+    assert urls["Recoverable via post_id"] == (
+        "https://www.reddit.com/r/devops/comments/good1"
+    )
+    # Nothing to reconstruct from → kept on the listing url rather than dropped.
+    assert urls["Nothing to recover from"] == "https://www.reddit.com/r/devops/rising"
+
+
 def load_source():
     path = Path(__file__).parent / "reddit_source.py"
     spec = importlib.util.spec_from_file_location("reddit_test_source", path)
